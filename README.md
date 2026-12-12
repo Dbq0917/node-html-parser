@@ -84,12 +84,14 @@ Parse the data provided, wrap the result in a new node, and return the root of t
   {
     lowerCaseTagName: false,		// convert tag name to lower case (hurts performance heavily)
     comment: false,           		// retrieve comments (hurts performance slightly)
+    preserveComments: false,  		// alias of comment:true; keeps comments for a lossless parse -> serialize round-trip
     fixNestedATags: false,    		// fix invalid nested <a> HTML tags 
     parseNoneClosedTags: false, 	// close none closed HTML tags instead of removing them 
     preserveTagNesting: false,		// preserve invalid HTML nesting instead of auto-closing tags (e.g. <p><p>bar</p></p>)
     voidTag: {
       tags: ['area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'param', 'source', 'track', 'wbr'],	// optional and case insensitive, default value is ['area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'param', 'source', 'track', 'wbr']
-      closingSlash: true	// optional, default false. void tag serialisation, add a final slash <br/>
+      closingSlash: true,		// optional, default false. void tag serialisation, add a final slash <br/>
+      preserveClosingSlash: true	// optional, default false. keep the self-closing slash and its whitespace exactly as in the source (<img .../>) for a lossless round-trip
     },
     blockTextElements: {
       script: true,		// keep text content when parsing
@@ -342,6 +344,14 @@ Get or Set tag name of HTMLElement. Note that the returned value is an uppercase
 ### structuredText
 
 Get structured Text.
+
+### getText()
+
+Element-boundary aware plain text for summaries and content extraction. Unlike `text`,
+which concatenates adjacent text runs verbatim (so `<span>标签</span>裸字` becomes
+`标签裸字`), `getText()` keeps inline element boundaries apart with a single space
+(`标签 裸字`), starts a new line for block-level elements and `<br>`, and ignores comments.
+Whitespace is normalized per line.
 
 ### structure
 

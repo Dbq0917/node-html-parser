@@ -35,12 +35,38 @@ export default abstract class Node {
 			this.parentNode.childNodes = children.filter((child) => {
 				return this !== child;
 			});
+			const parent = this.parentNode;
 			this.parentNode = null;
+			if (typeof (parent as { invalidateQueryIndex?: () => void }).invalidateQueryIndex === 'function') {
+				(parent as { invalidateQueryIndex: () => void }).invalidateQueryIndex();
+			}
 		}
 		return this;
 	}
 	public get innerText() {
 		return this.rawText;
+	}
+	/**
+	 * Walk parent links to the topmost node of the document.
+	 * Used to locate the per-document query index from any subtree.
+	 */
+	public getRootNode(): Node {
+		let node: Node = this;
+		while (node.parentNode) {
+			node = node.parentNode as Node;
+		}
+		return node;
+	}
+	/**
+	 * Whether `other` is this node itself or one of its descendants.
+	 */
+	public contains(other: Node | null | undefined): boolean {
+		let node = other;
+		while (node) {
+			if (node === this) return true;
+			node = node.parentNode;
+		}
+		return false;
 	}
 	public get textContent() {
 		return decodeHTML(this.rawText);

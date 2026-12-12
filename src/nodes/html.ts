@@ -2,6 +2,8 @@ import { _compileUnsafe, is, prepareContext, selectAll, selectOne } from 'css-se
 import { decodeHTML, decodeHTMLAttribute, encode } from 'entities';
 import arr_back from '../back';
 import Matcher from '../matcher';
+import { candidateElements, compileSelector } from '../query-cache';
+import { getQueryIndex } from '../query-index';
 import VoidTag from '../void-tag';
 import CommentNode from './comment';
 import Node from './node';
@@ -36,6 +38,24 @@ function decode(val: string) {
 	return decodeHTML(val);
 }
 
+// Shared defaults for nodes parsed without custom void tags or options. Keeping one instance
+// avoids allocating a VoidTag and an options object for every element of a large document.
+const sharedVoidTag = new VoidTag();
+const EMPTY_OPTIONS: Partial<Options> = {};
+
+function isDefaultVoidTag(voidTag: VoidTag): boolean {
+	if (voidTag === sharedVoidTag) return true;
+	return (
+		voidTag.addClosingSlash === false &&
+		voidTag.preserveClosingSlash === false &&
+		DEFAULT_VOID_TAGS.every((tag) => voidTag.isVoidElement(tag))
+	);
+}
+
+const DEFAULT_VOID_TAGS = [
+	'area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'param', 'source', 'track', 'wbr'
+];
+
 // script and style hold raw text, which the DOM never entity-decodes
 function isRawTextElement(el: HTMLElement) {
 	return /^(script|style)$/i.test(el.rawTagName);
@@ -63,6 +83,107 @@ function textOf(el: HTMLElement): string {
 		}
 	}
 	return text + decode(raw);
+}
+
+// Element-boundary aware text extraction. Unlike textOf(), which concatenates sibling
+// text runs verbatim (so `<span>a</span>b` and `<b>x</b>y` come out glued together),
+// this keeps inline element boundaries apart with a space and starts a new line for
+// block-level elements and <br>. Comments never contribute text, as in the DOM.
+function boundaryTextOf(root: HTMLElement): string {
+	return buildBoundaryText(root);
+}
+
+function buildBoundaryText(root: HTMLElement): string {
+	type Piece = { kind: 'text'; value: string } | { kind: 'edge' } | { kind: 'line' };
+	const pieces: Piece[] = [];
+	// Iterative DFS that emits an edge at every element open/close and between every pair of
+	// sibling content nodes, so no two text runs can ever be concatenated without a boundary.
+	const stack: { node: Node; phase: 'enter' | 'exit'; block: boolean }[] = [];
+	for (let i = root.childNodes.length - 1; i >= 0; i--) stack.push({ node: root.childNodes[i], phase: 'enter', block: false });
+	let previousEmittedContent = false;
+	while (stack.length > 0) {
+		const frame = stack.pop() as { node: Node; phase: 'enter' | 'exit'; block: boolean };
+		const node = frame.node;
+		if (frame.phase === 'exit') {
+			pieces.push({ kind: 'edge' });
+			if (frame.block) pieces.push({ kind: 'line' });
+			previousEmittedContent = false;
+			continue;
+		}
+		if (node instanceof HTMLElement) {
+			const tag = node.rawTagName;
+			if (/^br$/i.test(tag)) {
+				pieces.push({ kind: 'line' });
+				previousEmittedContent = false;
+				continue;
+			}
+			if (isRawTextElement(node)) {
+				pieces.push({ kind: 'text', value: node.rawText });
+				previousEmittedContent = true;
+				continue;
+			}
+			const isBlock = kBlockElements.has(tag);
+			if (isBlock) {
+				pieces.push({ kind: 'line' });
+				previousEmittedContent = false;
+			}
+			pieces.push({ kind: 'edge' });
+			stack.push({ node, phase: 'exit', block: isBlock });
+			for (let i = node.childNodes.length - 1; i >= 0; i--) {
+				stack.push({ node: node.childNodes[i], phase: 'enter', block: isBlock });
+			}
+			previousEmittedContent = false;
+		} else if (node.nodeType === NodeType.COMMENT_NODE) {
+			// Comments never contribute rendered text and do not introduce a boundary.
+			continue;
+		} else {
+			if (previousEmittedContent) pieces.push({ kind: 'edge' });
+			pieces.push({ kind: 'text', value: decode((node as TextNode).rawText) });
+			previousEmittedContent = true;
+		}
+	}
+	// Pre-compute, for each edge, whether text exists on each side without an intervening line.
+	const hasTextToLeft: boolean[] = new Array(pieces.length);
+	let seenTextOnLine = false;
+	for (let i = 0; i < pieces.length; i++) {
+		const piece = pieces[i];
+		if (piece.kind === 'line') {
+			seenTextOnLine = false;
+		} else if (piece.kind === 'text') {
+			if (/\S/.test(piece.value)) seenTextOnLine = true;
+		}
+		hasTextToLeft[i] = seenTextOnLine;
+	}
+	const hasTextToRight: boolean[] = new Array(pieces.length);
+	seenTextOnLine = false;
+	for (let i = pieces.length - 1; i >= 0; i--) {
+		const piece = pieces[i];
+		if (piece.kind === 'line') {
+			seenTextOnLine = false;
+		} else if (piece.kind === 'text') {
+			if (/\S/.test(piece.value)) seenTextOnLine = true;
+		}
+		hasTextToRight[i] = seenTextOnLine;
+	}
+	let out = '';
+	for (let i = 0; i < pieces.length; i++) {
+		const piece = pieces[i];
+		if (piece.kind === 'line') {
+			out += '\n';
+		} else if (piece.kind === 'edge') {
+			// A space is only required when non-whitespace text sits on both sides of the edge.
+			// Source whitespace inside neighboring text tokens already provides separation.
+			if (hasTextToLeft[i] && hasTextToRight[i]) out += ' ';
+		} else {
+			out += piece.value;
+		}
+	}
+	return out
+		.split('\n')
+		.map((line) => line.replace(/[ \t\f\r]+/g, ' ').replace(/^ +| +$/g, ''))
+		.join('\n')
+		.replace(/\n{2,}/g, '\n')
+		.replace(/^\n+|\n+$/g, '');
 }
 
 // Attribute objects are plain objects, so a name like `toString` or `constructor` is an
@@ -235,10 +356,24 @@ export default class HTMLElement extends Node {
 	 * @internal
 	 */
 	public _rawAttrsSeparator = ' ';
-	private _parseOptions: Partial<Options>;
+	declare private _parseOptions: Partial<Options> | undefined;
+	declare private _voidTag: VoidTag | undefined;
 	private _id: string;
 	public rawTagName: string; // there is not friend funciton in es
-	public classList: DOMTokenList;
+	declare private _classList: DOMTokenList | undefined;
+	/** Initial class tokens captured while parsing; consumed once when classList is first read. */
+	declare private _initialClassTokens: string[] | undefined;
+	/**
+	 * Whether the source start tag carried a trailing `/>` (self-closing syntax).
+	 * Used by the void-tag lossless round-trip so a parsed `<img .../>` keeps its slash.
+	 * @internal
+	 */
+	public _selfClosing = false;
+	/**
+	 * Whitespace immediately before the self-closing slash in the source (usually '' or ' ').
+	 * @internal
+	 */
+	public _selfClosingSpace = '';
 
 	/**
 	 * Node Type declaration.
@@ -276,19 +411,23 @@ export default class HTMLElement extends Node {
 		public rawAttrs = '',
 		parentNode = null as HTMLElement | null,
 		range?: [number, number],
-		private voidTag = new VoidTag(),
-		_parseOptions = {} as Partial<Options>
+		voidTag: VoidTag = sharedVoidTag,
+		_parseOptions: Partial<Options> = EMPTY_OPTIONS
 	) {
 		super(parentNode, range);
 		this.rawTagName = tagName;
 		this.rawAttrs = rawAttrs || '';
 		this._id = keyAttrs.id || '';
 		this.childNodes = [];
-		this._parseOptions = _parseOptions;
-		this.classList = new DOMTokenList(
-			keyAttrs.class ? splitClassNames(keyAttrs.class) : [],
-			(classList) => this.setAttribute('class', classList.toString()) // eslint-disable-line @typescript-eslint/no-unsafe-member-access, @typescript-eslint/no-unsafe-call
-		);
+		// Only keep per-node copies when they differ from the shared defaults, so a document
+		// parsed with default options shares one VoidTag and one options object across nodes.
+		// A VoidTag with the built-in tag list and no closing slash is equivalent to the shared one.
+		if (!isDefaultVoidTag(voidTag)) this._voidTag = voidTag;
+		if (Object.keys(_parseOptions).length > 0) this._parseOptions = _parseOptions;
+		// DOMTokenList is allocated lazily: most elements of a large document never have their
+		// classList touched, so building one per node wasted an object, a Set and a closure each.
+		this._initialClassTokens =
+			typeof keyAttrs.class === 'string' && keyAttrs.class !== '' ? splitClassNames(keyAttrs.class) : undefined;
 		if (keyAttrs.id) {
 			if (!rawAttrs) {
 				this.rawAttrs = `id="${keyAttrs.id}"`;
@@ -296,7 +435,7 @@ export default class HTMLElement extends Node {
 		}
 		if (keyAttrs.class) {
 			if (!rawAttrs) {
-				const cls = `class="${this.classList.toString()}"`;
+				const cls = `class="${(this._initialClassTokens as string[]).join(' ')}"`;
 				if (this.rawAttrs) {
 					this.rawAttrs += ` ${cls}`;
 				} else {
@@ -315,6 +454,7 @@ export default class HTMLElement extends Node {
 		this.childNodes = children.filter((child) => child !== node);
 		if (this.childNodes.length !== children.length && node.parentNode === this) {
 			node.parentNode = null;
+			this.invalidateQueryIndex();
 		}
 		return this;
 	}
@@ -331,6 +471,7 @@ export default class HTMLElement extends Node {
 			}
 			return child;
 		});
+		this.invalidateQueryIndex();
 		return this;
 	}
 	public get tagName() {
@@ -338,6 +479,7 @@ export default class HTMLElement extends Node {
 	}
 	public set tagName(newname: string) {
 		this.rawTagName = newname.toLowerCase();
+		this.invalidateQueryIndex();
 	}
 	public get localName() {
 		return this.rawTagName.toLowerCase();
@@ -345,6 +487,45 @@ export default class HTMLElement extends Node {
 
 	public get isVoidElement() {
 		return this.voidTag.isVoidElement(this.localName);
+	}
+
+	/** Void/self-closing tag configuration, shared for default parses. */
+	public get voidTag(): VoidTag {
+		return this._voidTag ?? sharedVoidTag;
+	}
+
+	/** Parse options in effect for this subtree, shared for default parses. */
+	public get parseOptions(): Partial<Options> {
+		return this._parseOptions ?? EMPTY_OPTIONS;
+	}
+
+	/**
+	 * Live class token list. Allocated on first access to keep per-node memory low for
+	 * large documents where classList is rarely read.
+	 */
+	public get classList(): DOMTokenList {
+		let list = this._classList;
+		if (!list) {
+			list = new DOMTokenList(this._initialClassTokens ?? [], (tokenList) =>
+				this.setAttribute('class', tokenList.toString())
+			);
+			this._classList = list;
+			this._initialClassTokens = undefined;
+		}
+		return list;
+	}
+
+	/**
+	 * Drop any cached query index for the document this node belongs to.
+	 * Called after every structural or attribute mutation so subsequent queries
+	 * rebuild against the current tree rather than read stale buckets.
+	 * @internal
+	 */
+	public invalidateQueryIndex() {
+		const root = this.getRootNode();
+		if (root instanceof HTMLElement) {
+			getQueryIndex(root).invalidate();
+		}
 	}
 
 	public get id() {
@@ -380,6 +561,18 @@ export default class HTMLElement extends Node {
 	 */
 	public get text() {
 		return textOf(this);
+	}
+	/**
+ * Element-boundary aware plain text for summaries and content extraction.
+ *
+ * Unlike {@link text}, which returns the raw concatenation of all text runs and glues
+ * adjacent markup together (e.g. `<span>标签</span>裸字` -> `标签裸字`), this method keeps
+ * inline element boundaries apart with a single space and starts a new line for block-level
+ * elements and `<br>`. Comments are ignored, matching rendered text. Whitespace is normalized
+ * per line; use {@link structuredText} when only block-level line breaks matter.
+ */
+	public getText(): string {
+		return boundaryTextOf(this);
 	}
 	/**
 	 * Get structured Text (with '\n' etc.)
@@ -452,7 +645,16 @@ export default class HTMLElement extends Node {
 					const rawAttrs = item.rawAttrs;
 					const attrs = rawAttrs ? `${item._rawAttrsSeparator}${rawAttrs}` : '';
 					if (item.voidTag.isVoidElement(tag.toLowerCase())) {
-						out.push(item.voidTag.formatNode(tag, attrs, ''));
+						if (item.voidTag.addClosingSlash || (item.voidTag.preserveClosingSlash && item._selfClosing)) {
+							// With the global closingSlash option keep the historical `<tag ... />` form;
+							// in preserve mode reproduce the exact whitespace the source used.
+							const closingSpace = item.voidTag.addClosingSlash
+								? attrs && !attrs.endsWith(' ') ? ' ' : ''
+								: attrs.endsWith(' ') ? '' : item._selfClosingSpace;
+							out.push(`<${tag}${attrs}${closingSpace}/>`);
+						} else {
+							out.push(`<${tag}${attrs}>`);
+						}
 						continue;
 					}
 					out.push(`<${tag}${attrs}>`);
@@ -469,24 +671,26 @@ export default class HTMLElement extends Node {
 	}
 
 	public set innerHTML(content: string) {
-		const r = parse(content, this._parseOptions);
+		const r = parse(content, this.parseOptions);
 		const nodes = r.childNodes.length ? r.childNodes : [new TextNode(content, this)];
 		resetParent(nodes, this);
 		resetParent(this.childNodes, null);
 		this.childNodes = nodes;
+		this.invalidateQueryIndex();
 	}
 
 	public set_content(content: string | Node | Node[], options = {} as Partial<Options>) {
 		if (content instanceof Node) {
 			content = [content];
 		} else if (typeof content == 'string') {
-			options = { ...this._parseOptions, ...options };
+			options = { ...this.parseOptions, ...options };
 			const r = parse(content, options);
 			content = r.childNodes.length ? r.childNodes : [new TextNode(r.innerHTML, this)];
 		}
 		resetParent(this.childNodes, null);
 		resetParent(content, this);
 		this.childNodes = content;
+		this.invalidateQueryIndex();
 		return this;
 	}
 
@@ -497,7 +701,7 @@ export default class HTMLElement extends Node {
 				if (node instanceof Node) {
 					return [node];
 				} else if (typeof node == 'string') {
-					const r = parse(node, this._parseOptions);
+					const r = parse(node, this.parseOptions);
 					return r.childNodes.length ? r.childNodes : [new TextNode(node, this)];
 				}
 				return [];
@@ -508,6 +712,7 @@ export default class HTMLElement extends Node {
 		});
 		resetParent([this], null);
 		parent.childNodes = [...parent.childNodes.slice(0, idx), ...resetParent(content, parent), ...parent.childNodes.slice(idx + 1)];
+		parent.invalidateQueryIndex();
 		return this;
 	}
 
@@ -596,6 +801,7 @@ export default class HTMLElement extends Node {
 		this.rawAttrs = attrs;
 		this._rawAttrsSeparator = ' ';
 		delete this._rawAttrs;
+		this.invalidateQueryIndex();
 		return this;
 	}
 
@@ -605,6 +811,30 @@ export default class HTMLElement extends Node {
 	 * @return {HTMLElement[]}  matching elements
 	 */
 	public querySelectorAll(selector: string): HTMLElement[] {
+		// Fast path: reuse the compiled selector and restrict the walk to indexed candidates,
+		// so repeated queries stay linear in the match count instead of the whole document.
+		// Only the document root can be served directly from the index (subtree scopes and
+		// non-element targets such as comments fall back to the full css-select engine).
+		const root = this.getRootNode();
+		if (root === this && !selector.includes('!--')) {
+			try {
+				const index = getQueryIndex(root as HTMLElement);
+				const cachedAll = index.getCachedResult(selector);
+				if (cachedAll !== undefined) return cachedAll;
+				const { tokens, query } = compileSelector(selector);
+				const scope = index.revision;
+				const candidates = candidateElements(tokens, index);
+				if (candidates !== null && scope === index.revision) {
+					const result: HTMLElement[] = [];
+					for (const element of candidates) {
+						if (query.test(element)) result.push(element);
+					}
+					return index.setCachedResult(selector, result);
+				}
+			} catch {
+				// Fall through to the generic engine for anything the index or css-what parse rejects.
+			}
+		}
 		return selectAll(selector, this as HTMLElement, selectOptions);
 	}
 
@@ -614,6 +844,26 @@ export default class HTMLElement extends Node {
 	 * @return {(HTMLElement|null)}    matching node
 	 */
 	public querySelector(selector: string): HTMLElement | null {
+		// Same fast path as querySelectorAll, stopping at the first match in document order.
+		const root = this.getRootNode();
+		if (root === this && !selector.includes('!--')) {
+			try {
+				const index = getQueryIndex(root as HTMLElement);
+				const cachedFirst = index.getCachedFirst(selector);
+				if (cachedFirst !== undefined) return cachedFirst;
+				const { tokens, query } = compileSelector(selector);
+				const scope = index.revision;
+				const candidates = candidateElements(tokens, index);
+				if (candidates !== null && scope === index.revision) {
+					for (const element of candidates) {
+						if (query.test(element)) return index.setCachedFirst(selector, element);
+					}
+					return index.setCachedFirst(selector, null);
+				}
+			} catch {
+				// Fall through to the generic engine.
+			}
+		}
 		// css-select 7 only visits element nodes. Matcher.findOne visits every
 		// node, so querySelector('!--') still finds comment nodes, as it did
 		// with css-select 5. _compileUnsafe is used because compile() would
@@ -858,6 +1108,7 @@ export default class HTMLElement extends Node {
 		if (key.toLowerCase() === 'class') {
 			this.syncClassList();
 		}
+		this.invalidateQueryIndex();
 		return this;
 	}
 
@@ -868,7 +1119,13 @@ export default class HTMLElement extends Node {
 		const attrs = this.rawAttributes;
 		const key = Object.keys(attrs).find((k) => k.toLowerCase() === 'class');
 		const value = key ? decodeAttribute(attrs[key] || '') : '';
-		this.classList._reset(splitClassNames(value));
+		const tokens = splitClassNames(value);
+		if (this._classList) {
+			this._classList._reset(tokens);
+		} else {
+			// Keep the lazy initializer in sync without allocating the DOMTokenList.
+			this._initialClassTokens = tokens;
+		}
 	}
 
 	public hasAttribute(key: string) {
@@ -922,6 +1179,7 @@ export default class HTMLElement extends Node {
 		if (k2 === 'class') {
 			this.syncClassList();
 		}
+		this.invalidateQueryIndex();
 		return this;
 	}
 
@@ -952,6 +1210,7 @@ export default class HTMLElement extends Node {
 			this._id = attributes['id'];
 		}
 		this.syncClassList();
+		this.invalidateQueryIndex();
 		return this;
 	}
 
@@ -959,7 +1218,7 @@ export default class HTMLElement extends Node {
 		if (arguments.length < 2) {
 			throw new Error('2 arguments required');
 		}
-		const p = parse(html, this._parseOptions);
+		const p = parse(html, this.parseOptions);
 		if (where === 'afterend') {
 			this.after(...p.childNodes);
 		} else if (where === 'afterbegin') {
@@ -981,12 +1240,14 @@ export default class HTMLElement extends Node {
 		const nodes = resolveInsertable(insertable);
 		resetParent(nodes, this);
 		this.childNodes.unshift(...nodes);
+		this.invalidateQueryIndex();
 	}
 	/** Append nodes or strings to this node's children. */
 	public append(...insertable: NodeInsertable[]) {
 		const nodes = resolveInsertable(insertable);
 		resetParent(nodes, this);
 		this.childNodes.push(...nodes);
+		this.invalidateQueryIndex();
 	}
 	/** Insert nodes or strings before this node. */
 	public before(...insertable: NodeInsertable[]) {
@@ -994,6 +1255,7 @@ export default class HTMLElement extends Node {
 		const siblings = this.parentNode.childNodes;
 		resetParent(nodes, this.parentNode);
 		siblings.splice(siblings.indexOf(this), 0, ...nodes);
+		this.parentNode.invalidateQueryIndex();
 	}
 	/** Insert nodes or strings after this node. */
 	public after(...insertable: NodeInsertable[]) {
@@ -1001,6 +1263,7 @@ export default class HTMLElement extends Node {
 		const siblings = this.parentNode.childNodes;
 		resetParent(nodes, this.parentNode);
 		siblings.splice(siblings.indexOf(this) + 1, 0, ...nodes);
+		this.parentNode.invalidateQueryIndex();
 	}
 
 	public get nextSibling(): Node | null {
@@ -1116,7 +1379,7 @@ export default class HTMLElement extends Node {
 
 	/** Clone this Node */
 	public clone() {
-		return parse(this.toString(), this._parseOptions).firstChild;
+		return parse(this.toString(), this.parseOptions).firstChild;
 	}
 }
 
@@ -1243,6 +1506,13 @@ export interface Options {
 	lowerCaseTagName?: boolean;
 	comment?: boolean;
 	/**
+	 * Preserve HTML comments during a parse -> edit -> serialize round-trip.
+	 * Alias of `comment: true`; kept as a separate name so lossless round-trip
+	 * options read together. When neither `comment` nor `preserveComments` is set,
+	 * the historical default applies and comments are dropped.
+	 */
+	preserveComments?: boolean;
+	/**
 	 * @see PR #215 for explanation
 	 */
 	fixNestedATags?: boolean;
@@ -1263,6 +1533,12 @@ export interface Options {
 		 * void tag serialisation, add a final slash <br/>
 		 */
 		closingSlash?: boolean;
+		/**
+		 * Keep the trailing slash of a self-closed void tag exactly as written in the source,
+		 * e.g. parse `<img src="a.png"/>` and serialize it back unchanged. Defaults to false,
+		 * which keeps the historical behavior of normalizing void tags to `<img ...>`.
+		 */
+		preserveClosingSlash?: boolean;
 	};
 	closeAllByClosing?: boolean;
 }
@@ -1318,7 +1594,9 @@ function escapeRegExp(value: string) {
  * @return {HTMLElement}      root element
  */
 export function base_parse(data: string, options = {} as Partial<Options>) {
-	const voidTag = new VoidTag(options?.voidTag?.closingSlash, options?.voidTag?.tags);
+	const preserveClosingSlash = options?.voidTag?.preserveClosingSlash === true;
+	const keepComments = options.comment === true || options.preserveComments === true;
+	const voidTag = new VoidTag(options?.voidTag?.closingSlash, options?.voidTag?.tags, preserveClosingSlash);
 	const hasCDATA = data.includes('<![CDATA[');
 	const markupPattern = hasCDATA ? kMarkupPatternWithCDATA : kMarkupPattern;
 	const configuredBlockTextElements = options.blockTextElements;
@@ -1393,7 +1671,7 @@ export function base_parse(data: string, options = {} as Partial<Options>) {
 
 		// Handle comments
 		if (matchText[1] === '!') {
-			if (options.comment) {
+			if (keepComments) {
 				// Only keep what is in between <!-- and -->
 				const text = data.substring(tagStartPos + 4, tagEndPos - 3);
 				currentParent.appendChild(new CommentNode(text, null, createRange(tagStartPos, tagEndPos)));
@@ -1447,6 +1725,13 @@ export function base_parse(data: string, options = {} as Partial<Options>) {
 			if (attributes && attributes[0] !== ' ') {
 				// Keep a line break or tab before the first attribute
 				element._rawAttrsSeparator = attributes[0];
+			}
+			if (preserveClosingSlash && closingSlash && voidTag.isVoidElement(tagName)) {
+				// Remember the source carried `/>` so serialization can put the slash back
+				element._selfClosing = true;
+				// The whitespace the source put between the last attribute and the slash
+				const trailingSpace = /[\t\n\f\r ]+$/.exec(attributes);
+				element._selfClosingSpace = trailingSpace ? trailingSpace[0] : '';
 			}
 			// Initialize range (end position updated later for closed tags)
 			currentParent = currentParent.appendChild(element);

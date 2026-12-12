@@ -2,7 +2,8 @@ export default class VoidTag {
 	private voidTags: Set<string>;
 	public constructor(
 		public addClosingSlash = false,
-		tags?: string[]
+		tags?: string[],
+		public preserveClosingSlash = false
 	) {
 		if (Array.isArray(tags)) {
 			this.voidTags = tags.reduce((set, tag) => {
@@ -15,7 +16,7 @@ export default class VoidTag {
 		}
 	}
 	public formatNode(tag: string, attrs: string, innerHTML: string) {
-		const addClosingSlash = this.addClosingSlash;
+		const addClosingSlash = this.addClosingSlash || this.preserveClosingSlash;
 		const closingSpace = (addClosingSlash && attrs && !attrs.endsWith(' ')) ? ' ' : '';
 		const closingSlash = addClosingSlash ? `${closingSpace}/` : '';
 		return this.isVoidElement(tag.toLowerCase()) ? `<${tag}${attrs}${closingSlash}>` : `<${tag}${attrs}>${innerHTML}</${tag}>`;

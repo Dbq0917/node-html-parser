@@ -2,6 +2,20 @@
 
 All notable changes to this project will be documented in this file. See [standard-version](https://github.com/conventional-changelog/standard-version) for commit guidelines.
 
+## Unreleased
+
+### Features
+
+* add `voidTag.preserveClosingSlash` to keep a void element's self-closing slash and its whitespace exactly as written for a lossless round-trip
+* add `preserveComments` parse option as an alias of `comment: true`
+* add `HTMLElement#getText()`, an element-boundary aware text extractor that separates inline elements with a space and block elements/`<br>` with a line break
+* add per-document query index with selector compile/result caching so repeated `querySelectorAll`/`querySelector` calls stay in the low milliseconds on large documents
+* add `Node#getRootNode()` and `Node#contains()`
+
+### Performance
+
+* allocate `DOMTokenList` lazily and share the default `VoidTag`/options instances across nodes, cutting per-node heap usage on large documents
+
 ### [9.0.18](https://github.com/taoqf/node-html-parser/compare/v9.0.17...v9.0.18) (2026-12-11)
 
 
